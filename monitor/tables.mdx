@@ -1,0 +1,163 @@
+---
+title: "Tables and columns"
+description: "How Monitor lays out rows in one table, give a category its own table, write to a table your team created, and fix a table Monitor refuses."
+---
+
+By default, every category writes to one OLAP table named `monitor`. Each tick adds one row per category that is due, or one per entity such as a mount, a disk, or a process. You only need this page to choose your own table layout or to fix a table Monitor refuses.
+
+## Row layout
+
+Every row carries these columns, followed by the columns of its own category:
+
+| Column | Type | Value |
+| --- | --- | --- |
+| `id` | `utf8`, primary key | A unique row key. |
+| `ts` | `int64` | Sample time in Unix milliseconds. All rows of one tick share it. |
+| `host` | `utf8` | The [`host` setting](/monitor/configuration#name-the-rows). |
+| `category` | `utf8` | The category that wrote the row, such as `cpu` or `fs`. |
+| `name` | `utf8`, nullable | The `name` setting. The column exists only when `name` is set. |
+| Labels | `utf8`, nullable | One column per label. The four cloud label columns are present unless [`cloud_labels`](/monitor/configuration#name-the-rows) is `false`, and null when the host has no value. |
+
+Metric columns are named `<category>_<metric>`, such as `cpu_used_pct`, `fs_mount`, or `process_pid`. The [metrics reference](/monitor/metrics) lists them all.
+
+Every column except `id`, `ts`, `host`, and `category` is nullable. A row fills only its own category's columns, so in a `memory` row every `cpu_` column is null. Within its own category, null means the monitor could not read the metric, such as `pressure` on a kernel without pressure stall information, or a rate without an earlier sample. A genuine zero is written as `0`. [Empty metrics](/monitor/metrics#empty-metrics) lists which metrics can be null and when.
+
+With `per_core`, `cpu` writes a whole-host row with `cpu_core` null and one row per core. Filter on `cpu_core` being null for the host's figures.
+
+To read one category, filter on `category`. The Python client reads the token from `NABEDRA_TOKEN`:
+
+```python
+from nabedra import Database, col
+
+db = Database("https://db.example.com", mode="olap")
+disks = (
+    db.table("monitor")
+    .where(col("category") == "disk")
+    .select("ts", "host", "disk_device", "disk_util_pct")
+    .order_by("ts", desc=True)
+    .limit(100)
+    .collect()
+)
+```
+
+Several monitors can write to one table. Each row carries its `host`, and the `name` setting can tell apart monitors on the same host.
+
+## How long rows are kept (retention)
+
+Monitor has no retention setting and keeps every row it writes. Nabedra Database has no row expiry or bulk delete yet, so a table grows until you drop it. `doctor` estimates the rows each table receives per day.
+
+To start a table over, drop it, for example with `db.table("monitor").drop()` in Python. A running monitor creates the table again at its next write and resends the rows of that write, so they are neither lost nor written twice. The new table has only the monitor's columns, even if your team created the old one.
+
+## Give a category its own table
+
+Set `table` on a category to write its rows to another table:
+
+```bash
+nabedra-monitor enable process --table process_metrics
+```
+
+```json
+"collect": { "process": { "table": "process_metrics" } }
+```
+
+Each table gets the fixed columns, the labels, and the columns of the categories written to it. The monitor sends one request per table per tick.
+
+A table holds at most 128 columns, and the `full` preset already needs 109 in one table. Before you add labels, `check`, or `exec` to it, give a category its own table or narrow it with [`only`](/monitor/configuration#choose-what-to-collect).
+
+## Rename columns
+
+`rename` writes a column under another name. It works for metric columns and for `id`, `ts`, `host`, `category`, `name`, and labels.
+
+```bash
+nabedra-monitor rename cpu_user_pct cpu_usage
+```
+
+```json
+"rename": { "cpu_user_pct": "cpu_usage" }
+```
+
+`rename COLUMN NEW_NAME` accepts the default name or the current name. Renaming a column back to its default name removes the entry. The rename applies to every table. For a metric or label column, a table that already has the old column keeps it with its earlier rows, and new rows go to the new column, which the monitor adds.
+
+Rename `id`, `ts`, `host`, or `category` only for a table that does not exist yet, or to match a table your team created. An existing table that the monitor created keeps these columns as its key and required columns, so it [refuses](#when-monitor-refuses-a-table) the renamed layout.
+
+### Name rules
+
+Table names, column names, and label names must match `[A-Za-z_][A-Za-z0-9_]{0,63}`. Two columns of one table cannot end up with the same name. Monitor checks these rules, and the 128-column limit, before it uses a config. For example, `rename cpu_user_pct cpu_used_pct` gives:
+
+```text
+nabedra-monitor: monitor.json: column "cpu_used_pct" and "rename.cpu_user_pct" would give two columns in one table the same name
+```
+
+## Write to a table your team created
+
+A team can create the table beforehand, with its own key and column names, and map the monitor's columns onto it with `rename`. Monitor accepts an existing table when:
+
+- Its primary key is a `utf8` column with the name the monitor writes for `id`.
+- Every column that the monitor also writes has the same type.
+- Every column is nullable, except the columns the monitor writes for `id`, `ts`, `host`, and `category`.
+- It has room for the columns it lacks, within 128 columns in total.
+
+Columns created with the Python ORM are required unless they are nullable, for example listed in `nullable_columns`. For example, a table with the key `metric_id` and the required columns `time`, `machine`, and `kind`:
+
+```python
+from nabedra import Database
+
+db = Database("https://db.example.com", mode="olap")
+db.create_table(
+    "host_metrics",
+    {"metric_id": str, "time": int, "machine": str, "kind": str},
+    key="metric_id",
+)
+```
+
+```json monitor.json
+{
+  "target": { "url": "https://db.example.com", "token": "${NABEDRA_TOKEN}", "table": "host_metrics" },
+  "preset": "minimal",
+  "rename": { "id": "metric_id", "ts": "time", "host": "machine", "category": "kind" }
+}
+```
+
+Before the monitor writes, run `nabedra-monitor doctor --config monitor.json` to see what it will do to each table. The output below is shortened: `doctor` lists all 52 columns to add.
+
+```text
+TABLE                    STATE                ADDS       FREE  EST. ROWS/DAY
+host_metrics             exists                 52         72          23040
+  columns to add: cloud_region, cloud_zone, cpu_ctx_switches_s, cpu_idle_pct, ...
+```
+
+`STATE` is `exists`, `will be created`, or `conflict`. `ADDS` counts the columns the monitor will add, and `FREE` the column slots left after that.
+
+## What Monitor changes in a table
+
+Before its first write to a table, the monitor prepares it: it reads the table's columns, creates the table if it is missing, or adds the columns it lacks. A new table has every column the config needs, `id` as the key, and every column except `id`, `ts`, `host`, and `category` nullable. Added columns are nullable. The monitor never removes or changes a column.
+
+`init`, `doctor`, `target` with options, and a change of the installed service's target also create and drop a scratch table named `_nabedra_monitor_probe_` followed by a random suffix, to check that the token can write. The token must be allowed to create and drop tables.
+
+Commands that change the tables, such as `enable`, `rename`, or `target --table`, prepare them before they save the change. See [How changes take effect](/monitor/configuration#how-changes-take-effect). If another client drops the table or changes its columns while the monitor writes, the monitor prepares the table again and resends the rows. When several monitors add columns to one new table at once, one may report `table "monitor" kept changing while the monitor reconciled it`. It retries, and the message needs no action unless it persists. See [How rows are delivered](/monitor/troubleshooting#how-rows-are-delivered).
+
+## When Monitor refuses a table
+
+Monitor refuses a table that cannot hold its rows, and says why. `doctor` shows the table as `conflict` and prints the reason. A command that changes the config refuses before it saves, as described in [How changes take effect](/monitor/configuration#how-changes-take-effect). A running monitor retries, shows the reason as `Last error` in `status`, and [stops after 10 minutes](/monitor/troubleshooting#when-the-monitor-stops-itself) if it can write no rows meanwhile.
+
+| Message | Fix |
+| --- | --- |
+| `table "bad_key": its primary key is the int64 column "id", but the monitor needs the utf8 column "id"` | Use another table, or `rename id` to the name of a `utf8` key column. The key of an existing table cannot change. |
+| `table "bad_type": column "cpu_used_pct" is int64, but the monitor writes float64` | `rename` that metric to an unused name, or use another table. |
+| `table "bad_required": column "owner" is not nullable, so rows that do not carry it would be rejected` | Use another table, or undo a `rename` of `id`, `ts`, `host`, or `category`. Only the columns the monitor writes for those four can be required. |
+| `table "full_table": the monitor needs 79 more columns but only 27 of 128 are free` | Turn off categories, narrow them with `only`, set `"cloud_labels": false`, or give some categories their own `table`. |
+| `table "monitor": the target refused to create it (...)` or `table "monitor": the target refused to add column "..." (...)` | Read the database's reason in parentheses. Check that the target is an OLAP server. |
+
+A command refuses with the reason followed by `The configuration was not changed`, and exits with status 1. For example, `target --table` with a table whose columns conflict leaves the file as it was.
+
+### Rows buffered for a refused table
+
+Rows already buffered keep the table they were sampled for. While the config still uses the refused table, because `target.table` names it or an enabled category writes to it, its rows stay buffered until it accepts them.
+
+If you fix a refusal by changing the config so that it no longer uses the refused table, for example by changing `target.table`, the new table gets the new rows, and the rows buffered for the old one can never be written. The monitor drops them once the target has refused that table for 30 minutes, at the first retry after that, which can be up to about 5 minutes later. Meanwhile `Last error` shows the refusal, followed by:
+
+```text
+No category in the configuration writes to table "monitor" any more: its buffered rows are dropped once it has been refused for 30 minutes
+```
+
+The same applies when writes to the old table keep failing because its columns do not match: once a batch has been refused for 30 minutes, every buffered row of that table is dropped. The dropped rows are counted in `Rows dropped`, and [`Last drop`](/monitor/troubleshooting#when-rows-are-dropped) names the table. To discard every buffered row at once instead, run `nabedra-monitor target --drop-buffer`. Like any `target` change, it needs a reachable target, an accepted token, and a config whose tables the target accepts.

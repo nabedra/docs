@@ -2,7 +2,7 @@
   "$schema": "https://mintlify.com/docs.json",
   "theme": "luma",
   "name": "Nabedra",
-  "description": "Documentation for Nabedra Database, the Python and TypeScript ORMs, Nabedra Cache, and Nabedra Events.",
+  "description": "Documentation for Nabedra Database, the Python and TypeScript ORMs, Nabedra Cache, Nabedra Events, and Nabedra Monitor.",
   "colors": {
     "primary": "#0A0A0A",
     "light": "#FAFAFA",
@@ -134,6 +134,23 @@
               "events/python-client",
               "events/olap-sink",
               "events/aws"
+            ],
+            "tag": "Preview"
+          }
+        ]
+      },
+      {
+        "tab": "Monitor",
+        "groups": [
+          {
+            "group": "Nabedra Monitor",
+            "pages": [
+              "monitor/quickstart",
+              "monitor/service",
+              "monitor/configuration",
+              "monitor/metrics",
+              "monitor/tables",
+              "monitor/troubleshooting"
             ],
             "tag": "Preview"
           }

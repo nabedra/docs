@@ -1,0 +1,259 @@
+---
+title: "Run Monitor as a service"
+sidebarTitle: "Run as a service"
+description: "Install Monitor as a systemd service, run it in a container or a Kubernetes pod, provision it on EC2, and change its target or token."
+---
+
+Monitor runs the same way everywhere: `nabedra-monitor run --config FILE` samples and sends until it is stopped. On a Linux host with systemd, `init` installs it as a service for you. In a container, make `run` the entry point.
+
+## Run under systemd
+
+You need root on a Linux host that runs systemd. `init`, `start`, `stop`, and `uninstall` refuse to run without systemd or root. `sudo` resets the environment and replaces `PATH` with its own `secure_path`, so it does not find a binary in `~/.cargo/bin` and does not pass on `NABEDRA_TOKEN`. Install the binary where root finds it first, then check that `sudo` finds it:
+
+```bash
+sudo install -m 0755 "$(command -v nabedra-monitor)" /usr/local/bin/nabedra-monitor
+sudo sh -c 'command -v nabedra-monitor'
+```
+
+The second command prints the path when `sudo nabedra-monitor` works. If it prints nothing, the distribution's `secure_path` leaves out `/usr/local/bin`: write `sudo /usr/local/bin/nabedra-monitor` wherever this page writes `sudo nabedra-monitor`.
+
+### Install the service
+
+Run `init` and answer its two prompts, `Database URL` and `Data token`. The token is not echoed.
+
+```bash
+sudo nabedra-monitor init
+```
+
+In a script, pass the settings as options. The token comes from `--token`, else from the `NABEDRA_TOKEN` environment variable, else from the prompt on a terminal. Because `sudo` drops `NABEDRA_TOKEN`, pass it on by name:
+
+```bash
+export NABEDRA_TOKEN='<your-data-token>'
+sudo --preserve-env=NABEDRA_TOKEN nabedra-monitor init --url https://db.example.com --preset standard
+```
+
+`--token` works too, but puts the token in the process list and the shell history. A script that already runs as root, such as EC2 user data, needs no `sudo` and passes the variable directly, as in [Provision on EC2](#provision-on-ec2).
+
+`--table`, `--name`, `--preset`, `--database`, and `--ca-file` set the [keys](/monitor/configuration#keys) `target.table`, `name`, `preset`, `target.database`, and `target.ca_file`. To install a complete config file instead, pass its path. A file whose `target.token` is `${NABEDRA_TOKEN}` also needs `--preserve-env=NABEDRA_TOKEN`, and the reference is read once, when `init` runs. A file with `target.token_file` needs nothing from the environment. Either way, `init` stores the token in its own credential file.
+
+```bash
+sudo --preserve-env=NABEDRA_TOKEN nabedra-monitor init monitor.json
+```
+
+`init` checks the file or the options before it needs root, so a mistake is reported first. It then checks that the token can create a table, prepares the table, installs and starts the service, and enables it at boot. It prints:
+
+```text
+Connected with a writable data token
+Table     monitor is ready
+Config    /etc/nabedra-monitor/monitor.json
+Token     /etc/nabedra-monitor/token (0600)
+Service   nabedra-monitor.service, enabled and started
+```
+
+The last line is `Rows sent` with a count when the first write happened within a few seconds, or `The first rows are sent at the first tick of the configured interval`.
+
+If `init` reports `service stopped during installation. Check journalctl -u nabedra-monitor`, the service is installed but not running. Read the reason with `sudo journalctl -u nabedra-monitor`, fix it, for example with `config apply`, and run `sudo nabedra-monitor start`. Running `init` again reports that the service is already installed.
+
+### Manage the service
+
+Without `--config`, every command except `run` acts on the installed service. Commands that read its state or token, or change its file, need root.
+
+```bash
+sudo nabedra-monitor status
+sudo nabedra-monitor enable process --top 10
+sudo nabedra-monitor every 30s
+sudo nabedra-monitor stop
+sudo nabedra-monitor start
+```
+
+| Command | Effect |
+| --- | --- |
+| `status` | Shows whether the service runs, its last write, and its counters. See [Read status](/monitor/troubleshooting#read-status). |
+| `stop` | Stops the service and disables it at boot. |
+| `start` | Starts the service and enables it at boot. Also restarts a service that [stopped itself](/monitor/troubleshooting#when-the-monitor-stops-itself). |
+| `enable`, `disable`, `every`, `rename`, `target`, `config apply`, `config edit` | Change `/etc/nabedra-monitor/monitor.json` and reload the running service. See [Configure Monitor](/monitor/configuration). |
+| `uninstall` | Removes the service. Also available as `delete` and `remove`. |
+
+The service writes its messages to the systemd journal. Read them with `sudo journalctl -u nabedra-monitor`.
+
+`init` installs a copy of the binary. To upgrade, install the new binary at `/usr/local/bin/nabedra-monitor`, then run `sudo nabedra-monitor uninstall` and `sudo nabedra-monitor init /etc/nabedra-monitor/monitor.json`. The kept config, token, and buffered rows are reused.
+
+### Change the target or the token
+
+```bash
+sudo nabedra-monitor target --url https://new-db.example.com
+sudo nabedra-monitor target --token "$NEW_TOKEN"
+```
+
+`target` checks that the new target accepts writes and prepares the tables before it switches. On the service, `--token` stores the token in `/etc/nabedra-monitor/token`, not in the config file. The new token appears in the process list while the command runs. To keep it out, copy the installed file with `sudo nabedra-monitor config show > monitor.json`, replace its `token_file` and `credential_id` under `target` with `"token": "${NABEDRA_TOKEN}"`, and apply the complete file with `sudo --preserve-env=NABEDRA_TOKEN nabedra-monitor config apply monitor.json`. Rows still buffered are sent to the new target, unless you add `--drop-buffer`. If the service had [stopped itself](/monitor/troubleshooting#when-the-monitor-stops-itself) over the old token, run `sudo nabedra-monitor start` afterwards.
+
+### Where the files are
+
+| Path | Contents |
+| --- | --- |
+| `/etc/nabedra-monitor/monitor.json` | The installed configuration. It refers to the token file and holds no token. |
+| `/etc/nabedra-monitor/token` | The token, in Monitor's own format, readable only by root (mode `0600`). systemd passes it to the service as a credential. Do not edit it by hand: change it with `target --token` or `config apply`. |
+| `/etc/nabedra-monitor/ca-<fingerprint>.pem` | A copy of `target.ca_file`, when one is set. |
+| `/var/lib/nabedra-monitor` | State: the disk buffer of unsent rows and the status file. |
+| `/etc/systemd/system/nabedra-monitor.service` | The unit. It runs `/usr/local/lib/nabedra-monitor/nabedra-monitor`, a copy of the binary that `init` installs. |
+
+The service runs as an unprivileged dynamic user, with the systemd sandboxing and CPU and memory limits set in the unit.
+
+### What the service can read
+
+The service reads `/proc` and `/sys` without extra privileges. While the `process` category is on, the service also gets the `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` capabilities, so it can read other users' processes. Turning `process` on or off restarts the service to apply the change. `exec` commands run as the service's user, inside the same sandbox.
+
+### Remove the service
+
+`uninstall` stops and removes the service. It keeps `/etc/nabedra-monitor`, with the config and the token, and the state in `/var/lib/nabedra-monitor`, unless you add `--purge`:
+
+```bash
+sudo nabedra-monitor uninstall
+sudo nabedra-monitor uninstall --purge
+```
+
+After an `uninstall` without `--purge`, `init` with options refuses to replace the kept config. Reinstall with it:
+
+```bash
+sudo nabedra-monitor init /etc/nabedra-monitor/monitor.json
+```
+
+Or remove the kept config, token, and buffered rows with `sudo nabedra-monitor uninstall --purge`, then run `init` with options.
+
+## Run in a container
+
+Nabedra Monitor has no published image yet. The repository's `deploy/Dockerfile` builds a minimal image from a static Linux executable. On an x86-64 host with Docker, build the executable in a Rust Alpine container, then the image:
+
+```bash
+git clone https://github.com/nabedra/monitor && cd monitor
+docker run --rm -v "$PWD":/src -w /src rust:1.94.1-alpine \
+  sh -c 'apk add --no-cache musl-dev && cargo build --release --locked'
+mkdir -p deploy/dist/amd64
+cp target/release/nabedra-monitor deploy/dist/amd64/
+docker build -t nabedra-monitor:local -f deploy/Dockerfile deploy
+```
+
+On an Arm host, copy the executable to `deploy/dist/arm64` instead.
+
+The image runs as UID 65532, keeps its state in `/var/lib/nabedra-monitor`, and starts `nabedra-monitor run --config /config/monitor.json`. Give each container:
+
+- A config file at `/config/monitor.json`, readable by UID 65532. Commands that edit a file save it with mode `0600`, so run `chmod 644 monitor.json` before you mount it. Its `target.url` must be reachable from the container, and plain HTTP works only on loopback. `127.0.0.1` is the container itself, so for a server on the same host without HTTPS, add `--network host` to `docker run`.
+- The token from your platform's secrets, in the environment variable the config names, such as `"token": "${NABEDRA_TOKEN}"`, or as a mounted file with `token_file`.
+- Its own volume at `/var/lib/nabedra-monitor`. Two monitors cannot share a state directory: the second one exits with `could not lock`.
+
+```bash
+docker run -d --name nabedra-monitor \
+  -e NABEDRA_TOKEN \
+  -v "$PWD/monitor.json:/config/monitor.json:ro" \
+  -v nabedra-monitor-state:/var/lib/nabedra-monitor \
+  nabedra-monitor:local
+docker exec nabedra-monitor /nabedra-monitor status
+```
+
+The image creates its state directory for UID 65532, and a new named volume starts as a copy of it, so it needs no setup. A bind-mounted host directory must be writable by UID 65532 itself, for example after `sudo chown 65532:65532 DIR`. When the state directory cannot be used, the monitor exits with an error that names it and says what it needs:
+
+```text
+nabedra-monitor: cannot use the state directory /var/lib/nabedra-monitor: Permission denied (os error 13). The monitor keeps its lock, its status and its buffer of unsent rows there, so the directory must exist or be creatable, and be writable by the user the monitor runs as (UID 65532). Fix its owner or mode, or set NABEDRA_MONITOR_STATE to another directory
+```
+
+To change the target, the token, or anything else, update the mounted config file or the secret and recreate the container. The buffered rows in its volume are sent at the next start.
+
+Replicas of one service can share a table. Each row carries its `host`, which is the pod or replica when the monitor detects one. See [Name the rows](/monitor/configuration#name-the-rows).
+
+A monitor that [stops itself](/monitor/troubleshooting#when-the-monitor-stops-itself) exits with status 78 and leaves its state volume as it is. Your platform's restart policy then applies, and a restarted monitor stops again after another 10 minutes if the cause remains.
+
+### Run as a Kubernetes sidecar
+
+Push the image you built to your registry, and keep the config in a ConfigMap and the token in a Secret, both named `nabedra-monitor`:
+
+```bash
+docker tag nabedra-monitor:local registry.example.com/nabedra-monitor:0.1.0
+docker push registry.example.com/nabedra-monitor:0.1.0
+kubectl create configmap nabedra-monitor --from-file=monitor.json
+kubectl create secret generic nabedra-monitor --from-literal=token="$NABEDRA_TOKEN"
+```
+
+Then add the monitor next to your application container. `POD_UID` gives each pod its own `host` and `instance_id`, and `fsGroup` makes the state volume writable.
+
+```yaml
+spec:
+  securityContext:
+    fsGroup: 65532
+  containers:
+    - name: nabedra-monitor
+      image: registry.example.com/nabedra-monitor:0.1.0
+      args: ["run", "--config", "/config/monitor.json"]
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+      env:
+        - name: NABEDRA_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: nabedra-monitor
+              key: token
+        - name: POD_UID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.uid
+      volumeMounts:
+        - name: monitor-config
+          mountPath: /config
+          readOnly: true
+        - name: monitor-state
+          mountPath: /var/lib/nabedra-monitor
+  volumes:
+    - name: monitor-config
+      configMap:
+        name: nabedra-monitor
+    - name: monitor-state
+      emptyDir:
+        sizeLimit: 128Mi
+```
+
+Each pod gets its own `emptyDir` state volume. It survives container restarts within the pod, but it is deleted with the pod. When the pod is replaced, for example by a rollout, an eviction, or a node failure, rows still buffered are lost and the `status` counters start again from zero. To keep the buffer across replacements, give each pod its own persistent volume, for example from a StatefulSet's `volumeClaimTemplates`. Pods cannot share one state volume.
+
+The repository's `deploy/kubernetes-sidecar.yml` and `deploy/container-apps-sidecar.yml` show resource limits and an Azure Container Apps variant. The Container Apps example also gives each replica its own `EmptyDir` state, which is lost the same way when the replica is replaced, for example by a new revision or scaling in. Replace their image, which is not published yet, with yours.
+
+### Observe the host from a container
+
+A container sees its own view of `/proc` and `/sys`. To report the host instead, mount the host's root filesystem read-only at `/host` and set `NABEDRA_MONITOR_ROOT=/host`. Run this instead of the `docker run` above, and give the container the host's name, which the rows carry as `host`:
+
+```bash
+docker run -d --name nabedra-monitor --hostname "$(hostname)" \
+  -e NABEDRA_TOKEN -e NABEDRA_MONITOR_ROOT=/host \
+  -v /:/host:ro,rslave \
+  -v "$PWD/monitor.json:/config/monitor.json:ro" \
+  -v nabedra-monitor-state:/var/lib/nabedra-monitor \
+  nabedra-monitor:local
+```
+
+The monitor then reads the host's `/proc` and `/sys` under `/host`, and measures each of the host's filesystems at its path under `/host`. Network, mount, and cgroup metrics come from process 1 in that root, which is the host's init process. `rslave` keeps filesystems that the host mounts later visible. Docker refuses it where `/` is not a shared mount, as on WSL, with `path / is mounted on / but it is not a shared or slave mount`. There, use `-v /:/host:ro`, which shows the filesystems mounted when the container starts.
+
+Mounting only the host's `/proc` and `/sys` under `/host` is not enough for `fs`. Its rows then keep `fs_mount`, `fs_fstype`, and `fs_readonly`, but leave the sizes empty, because a path under `/host` that is not the host's own mount would measure the container's filesystem.
+
+## Provision on EC2
+
+In EC2 user data, which runs as root, write a config and run `init` with the token from AWS Systems Manager Parameter Store. First provision the binary at `/usr/local/bin/nabedra-monitor`, the AWS CLI, and an instance role that can read the parameter. The static executable from the [container build](#run-in-a-container) runs on any x86-64 Linux instance, or on Arm when built there.
+
+```sh
+#!/bin/sh
+set -eu
+
+dir=$(mktemp -d)
+trap 'rm -rf -- "$dir"' EXIT
+cat > "$dir/monitor.json" <<'JSON'
+{
+  "target": { "url": "https://db.example.com", "token": "${NABEDRA_TOKEN}" },
+  "labels": { "env": "prod", "service": "api" }
+}
+JSON
+NABEDRA_TOKEN="$(aws ssm get-parameter --name /ops/nabedra-token --with-decryption \
+  --query Parameter.Value --output text)" \
+  /usr/local/bin/nabedra-monitor init "$dir/monitor.json"
+```
+
+On an EC2 instance that reports Amazon EC2 as its system vendor, the monitor reads the instance ID, type, region, and zone through IMDSv2 when it starts. It uses the instance ID as `host` and fills the cloud label columns.

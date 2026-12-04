@@ -1,0 +1,157 @@
+---
+title: "Configure Monitor"
+description: "Set the target and token, choose which categories to collect and how often, and change monitor.json from the command line."
+---
+
+Monitor reads one JSON file, `monitor.json`. Only the target URL and a token are required:
+
+```json monitor.json
+{
+  "target": { "url": "https://db.example.com", "token": "${NABEDRA_TOKEN}" }
+}
+```
+
+Every other key has a default. The commands in the table below change the file for you, as described in [How changes take effect](#how-changes-take-effect). Pass `--config FILE` to change a file of your own. Without it, the commands change the installed service's file, `/etc/nabedra-monitor/monitor.json`, and need root. See [Run Monitor as a service](/monitor/service).
+
+## Keys
+
+| Key | Default | Meaning | Command |
+| --- | --- | --- | --- |
+| `target.url` | Required | Origin of the OLAP server or gateway, such as `https://db.example.com`. | `target --url URL` |
+| `target.token` | One of `token` or `token_file` | Data token, written literally or as `${NAME}` to read an environment variable. | `target --token TOKEN` |
+| `target.token_file` | None | File that holds the token, such as a mounted secret. | `config edit` |
+| `target.table` | `"monitor"` | Table for every category that does not set its own. | `target --table NAME` |
+| `target.database` | None | Database name sent to a gateway that authorizes named databases. | `target --database NAME` |
+| `target.ca_file` | None | PEM bundle for a private certificate authority. | `target --ca-file FILE` |
+| [`preset`](#choose-what-to-collect) | `"standard"` | Starting set of categories: `minimal`, `standard`, or `full`. | `config edit`, or `init --preset` at install |
+| [`every`](#set-how-often) | `"1m"` | How often to sample and send every category without its own `every`. | `every DURATION` |
+| [`collect`](#choose-what-to-collect) | `{}` | Per-category switches and settings. | `enable`, `disable`, `every CATEGORY DURATION` |
+| [`collect.<category>.enabled`](#choose-what-to-collect) | `true` | `false` turns the category off and keeps the rest of its settings. | `disable CATEGORY`, `enable CATEGORY` |
+| [`rename`](/monitor/tables#rename-columns) | `{}` | Map from a default column name to the name written to the table. | `rename COLUMN NEW_NAME` |
+| [`host`](#name-the-rows) | `"auto"` | Value of the `host` column. `auto` uses the detected cloud instance, task, replica, or pod ID, else the hostname. | `config edit` |
+| [`name`](#name-the-rows) | None | Identifier for this monitor, 1 to 255 bytes, written to a `name` column. | `config edit`, or `init --name` at install |
+| [`labels`](#name-the-rows) | `{}` | Extra columns with a fixed text value in every row, such as `{"env": "prod"}`. | `config edit` |
+| [`cloud_labels`](#name-the-rows) | `true` | Add `instance_id`, `cloud_region`, `cloud_zone`, and `instance_type` columns, filled when the host reports them. | `config edit` |
+| [`buffer.max_disk`](/monitor/troubleshooting#the-disk-buffer) | `"64MiB"` | Disk limit of the local buffer of unsent rows. At least `"1MiB"`. | `config edit` |
+| `version` | `1` | Config format version. Only `1` is accepted. | `config edit` |
+
+There is no retention key: the monitor keeps every row it writes. See [How long rows are kept](/monitor/tables#how-long-rows-are-kept-retention). Other limits are in [Limits](/reference/limits#monitor).
+
+Write durations as a whole number and one unit, `s`, `m`, `h`, or `d`, from `1s` to `365d`, such as `"30s"` or `"5m"`. Write sizes as a whole number and `B`, `KiB`, `MiB`, or `GiB`.
+
+`config edit` opens the file in `$VISUAL`, `$EDITOR`, or `vi`, and applies it when the editor exits. If the edited file is invalid, it prints the error and discards the edit, leaving the file unchanged. `config apply FILE` replaces the configuration with another file. Both follow the same checks as the other commands. `config show` prints the file with `target.token` replaced by `<redacted>`. The full list of commands and options is in the [command reference](/reference/cli#nabedra-monitor).
+
+Unknown keys are errors. Errors name the file and the key and never repeat a value from the file:
+
+```text
+nabedra-monitor: monitor.json: unknown key "intervall" (top level)
+nabedra-monitor: monitor.json: "collect.cpu.every" must be a duration from 1s to 365d such as "30s"
+```
+
+## Connect to the database
+
+Set `target.url` to the origin of the server, with a scheme, a host, and an optional port, and no path. Monitor calls `GET /health/ready`, which must answer HTTP 200, and `POST /v1/operations` at the root of that origin. Use HTTPS for remote targets. Plain HTTP is accepted only for `localhost` and loopback addresses. HTTPS uses the system's trusted certificates, plus the certificates in `target.ca_file` when it is set.
+
+- **Standalone OLAP server.** Use the server's origin and its data token. Leave `target.database` unset.
+- **Application gateway.** Use the gateway's origin and the application bearer token it accepts. Set `target.database` only if the gateway authorizes that database name for the token. Monitor sends it in the `X-Nabedra-Database` header. The gateway in [Run the gateway](/server/gateway) serves only the operation and receipt routes, under its mount path, and has no `/health/ready`. Expose both endpoints at the root of the origin before you point Monitor at it.
+
+Give the token in exactly one way:
+
+- `"token": "${NABEDRA_TOKEN}"` reads an environment variable when the file is loaded.
+- `"token_file": "/run/secrets/nabedra-token"` reads a file. A relative path is resolved next to the config file.
+- `"token": "<literal token>"` stores the token in the file. In a file of your own, `target --token` writes it this way. Commands save your own config file with mode `0600`.
+
+The installed service keeps no token in its file. `init`, `target --token`, and `config apply` read the token, or the `${NAME}` reference or token file in the file they apply, when they run, and store it in `/etc/nabedra-monitor/token`. Pass a variable through `sudo`, for example `sudo --preserve-env=NABEDRA_TOKEN`. Commands also copy `target.ca_file` into `/etc/nabedra-monitor`, so after you replace the CA file, run `target --ca-file FILE` again. To rotate the token, see [Change the target or the token](/monitor/service#change-the-target-or-the-token).
+
+`${NAME}` references also work in `target.url`, `target.database`, `target.token_file`, and `target.ca_file`. If the token cannot be read, the error names the key and never the token, such as `nabedra-monitor: monitor.json: "target.token": missing environment variable NABEDRA_TOKEN`. `config validate` checks that the token can be read, without contacting the target.
+
+### Change the target
+
+`target` with no options prints the current URL, database, and table. With options, it changes only what you give. It first checks that the new target accepts writes and prepares the tables, then saves the file. If either fails, it prints why, followed by `The configuration was not changed`. Rows still buffered for the previous target are sent to the new one, each to the table it was sampled for. Add `--drop-buffer` to discard them instead. Only `--token` changes the token: without it, the stored token, token file, or `${NAME}` reference is kept as it is. An empty `--database ""` or `--ca-file ""` removes that setting.
+
+## Choose what to collect
+
+Metrics are grouped in categories, such as `cpu`, `memory`, and `fs`. `preset` turns on a starting set:
+
+| Preset | Categories |
+| --- | --- |
+| `minimal` | `cpu`, `memory`, `pressure`, `system`, `fs` |
+| `standard` (default) | `minimal`, plus `disk`, `net`, `agent` |
+| `full` | `standard`, plus `tcp`, `cgroup`, `process`, with `per_core` set for `cpu` |
+
+`check` and `exec` need targets or a command, so no preset turns them on. The [metrics reference](/monitor/metrics) lists every category's columns and options.
+
+Under `collect`, `true` turns a category on, `false` turns it off, and an object turns it on with settings. An object with `"enabled": false` turns the category off and keeps its settings for later. A category that `collect` does not mention follows the preset.
+
+```json
+{
+  "target": { "url": "https://db.example.com", "token": "${NABEDRA_TOKEN}" },
+  "preset": "standard",
+  "collect": {
+    "cpu": { "every": "10s", "per_core": true },
+    "net": false,
+    "process": { "top": 5, "by": "memory" }
+  }
+}
+```
+
+This example samples `cpu` every 10 seconds with a whole-host row and one row per core, stops `net`, and reports the five processes that use the most memory. These commands make the same changes, except `per_core` and `by`:
+
+```bash
+nabedra-monitor every cpu 10s --config monitor.json
+nabedra-monitor disable net --config monitor.json
+nabedra-monitor enable process --top 5 --config monitor.json
+```
+
+Each command prints `Updated` and the file's path, after `Table monitor is ready` when it added columns. `disable CATEGORY` keeps the category's settings: an entry with settings gets `"enabled": false`, and any other entry becomes `false`. `enable CATEGORY` turns it back on with those settings: it removes `"enabled": false`, or writes `true` when the entry has no settings. So `disable check` followed by `enable check` restores the same targets. `enable` also takes `--every DURATION` and `--table NAME`, and `--top` applies only to `process`. Set the other options, such as `per_core` and `by`, and the targets and commands that `check` and `exec` need, with `config edit`. To see the result, run `nabedra-monitor metrics --config monitor.json`: it shows whether each category is on, its interval, its table, and the name of each column.
+
+Every category object accepts these settings, plus the [options of that category](/monitor/metrics#categories):
+
+| Setting | Meaning |
+| --- | --- |
+| `enabled` | `true` by default. `false` turns the category off and keeps the rest of its settings, as `disable` writes it. While it is off, the settings must use known keys with values of the right type, but a `check` without `targets` or an `exec` without a `command` is accepted until the category is turned on. |
+| `every` | How often to sample and send this category. Defaults to the top-level `every`. |
+| `table` | Write this category to its own table instead of `target.table`. See [Tables and columns](/monitor/tables#give-a-category-its-own-table). |
+| `only` | Default column names of this category to keep, such as `["disk_util_pct"]`. Columns that tell rows apart, such as `disk_device`, are always kept. |
+
+## Set how often
+
+Monitor has one clock. `every` means "sample and send": at each tick, the monitor samples the categories that are due and sends their rows straight away, in one request per table. With the defaults, that is one request per minute.
+
+```bash
+nabedra-monitor every 30s --config monitor.json
+nabedra-monitor every cpu 10s --config monitor.json
+```
+
+`every DURATION` sets the top-level `every` and leaves categories that have their own `every` alone. `every CATEGORY DURATION` sets one category, which must be on. With `"cpu": {"every": "10s"}` and the default `"1m"`, the monitor sends six requests a minute: five with only the `cpu` row, and one with the rows of every category.
+
+All categories start together, at a random offset between 1 second and the shortest interval, capped at 60 seconds, which spreads a fleet's requests. Each category is then due every `every` from that start, so categories with intervals of `10s` and `1m` share a tick once a minute. If the monitor falls behind, it skips the ticks it missed. Categories that report rates, such as CPU percentages and network throughput, are sampled once at startup without writing rows, so the first rows already have real rates.
+
+## Name the rows
+
+Every row has a `host` column. With `"host": "auto"`, it is the Container Apps replica name, the pod UID or name, the ECS task ID, or the EC2 instance ID when the monitor detects one, and the hostname otherwise. Set `host` to any text from 1 to 255 bytes to override it.
+
+`name` adds a `name` column to every row, for example to tell apart two monitors on one host. It can hold 1 to 255 bytes without control characters.
+
+`labels` adds one text column per label, with the same value in every row. Label names follow the [column name rule](/monitor/tables#name-rules), cannot be `id`, `ts`, `host`, `category`, or `name`, and values can hold up to 1,024 bytes.
+
+With `cloud_labels` left on, the table always has the `instance_id`, `cloud_region`, `cloud_zone`, and `instance_type` columns. They are filled on EC2 (through IMDSv2), on ECS (through task metadata), and from the `POD_UID`, `POD_NAME`, `CONTAINER_APP_REPLICA_NAME`, `AWS_REGION`, `REGION_NAME`, `AVAILABILITY_ZONE`, `K8S_REGION`, `K8S_ZONE`, and `K8S_INSTANCE_TYPE` environment variables, and are null otherwise. Set `"cloud_labels": false` to leave the four columns out.
+
+## How changes take effect
+
+A command that changes the file checks the whole configuration first. If the change adds a table or columns, the command prepares the table on the target and prints `Table monitor is ready`. If the table conflicts with the change, `enable`, `disable`, `every`, `rename`, `target`, `config apply`, and `config edit` refuse with the reason, followed by `The configuration was not changed`, and exit with status 1.
+
+If the target cannot be reached when a change adds a table or columns, the command prints a warning and saves the change anyway, and the running monitor prepares the table at its next write. A change of target fails instead: `target`, and `config apply` or `config edit` with a new target for the installed service, must reach the new target.
+
+`enable`, `disable`, `every`, and `rename` also work when the token cannot be read, for example on a copy of a file whose token comes from an unset environment variable. When the change adds a table or columns, they then print a warning that they skipped the table check. `target` with options, `config apply`, `config edit`, `config validate`, `test`, `doctor`, `run`, and `init` need the token.
+
+A running monitor, including the installed service, checks its file every second and applies a change without restarting. Only turning `process` on or off restarts the installed service. A running monitor also rereads its token file and CA file when it receives `SIGHUP`, which the commands that change the installed service send. Applying a change restarts the clock, so the next rows can take up to a minute. If an edited file is invalid, the monitor keeps its previous configuration and reports an error that starts with `reload:`, shown as `Last error` in `status` until the next successful write. Prefer `config edit`, which checks the file before it saves it.
+
+## Keys written by Monitor
+
+Two keys appear in files that Monitor has changed. Leave them as they are, except when you replace the installed service's token with a `token` entry, as in [Change the target or the token](/monitor/service#change-the-target-or-the-token).
+
+| Key | Written by |
+| --- | --- |
+| `target.credential_id` | `init` and the commands that change the installed service's token. It identifies the token in `/etc/nabedra-monitor/token`. |
+| `buffer.epoch` | `target --drop-buffer`. A new value tells the running monitor to discard its buffered rows. |

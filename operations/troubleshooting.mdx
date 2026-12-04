@@ -18,5 +18,6 @@ description: "Diagnose startup, authentication, admission, and recovery failures
 | Events reports an unknown publish outcome | [Retry the same publish](/events/python-client#publish-events) while the original event would still be retained. If retention may have elapsed, check your application's records before publishing again. |
 | Events reports `lease_lost` | [Claim the subscription partition again](/events/python-client#claim-and-consume-a-subscription), then poll with the new lease to resume from the saved checkpoint. |
 | Events reports `checkpoint_expired` | Check the earliest available offset in the error and follow the [operator recovery procedure](/events/broker#recover-an-expired-checkpoint). |
+| Nabedra Monitor drops rows, reports an error, or stops | Run `nabedra-monitor status` and follow [Monitor troubleshooting](/monitor/troubleshooting). |
 
 For an OLAP cluster, `nabedra-db doctor --config PATH --json` checks local configuration and protected auth paths and probes a control object. Check `storage_read` in its report. The probe leaves write access unverified. Use the [matching Python CLI](/guides/installation#install-the-cli-and-server-together) to run `nabedra database cluster status --url URL --admin-token-file PATH` and inspect enrollment and worker capacity.

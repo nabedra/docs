@@ -1,9 +1,9 @@
 ---
 title: "Command-line reference"
-description: "Look up commands for nabedra, nabedra-db, and nabedra-events."
+description: "Look up commands for nabedra, nabedra-db, nabedra-events, and nabedra-monitor."
 ---
 
-The Python and TypeScript packages each install a `nabedra` launcher. The native executable is `nabedra-db`. Run the specific subcommand with `--help` for options supported by your build.
+The Python and TypeScript packages each install a `nabedra` launcher. The native executable is `nabedra-db`. Nabedra Monitor is the separate `nabedra-monitor` executable. Run the specific subcommand with `--help` for options supported by your build.
 
 ## Python launcher and administration
 
@@ -72,3 +72,35 @@ Run `./.nabedra-cache/bin/nabedra-db cache admin --help` to list the other admin
 Use the `nabedra-events` executable in the [broker image](/events/broker) or [build it for Linux](/events/aws#provision-the-brokers) and run it from `server/events/target/release` in the extracted archive.
 
 Use `nabedra-events serve --config PATH` to start the broker. `issue-grant --config PATH --grant PATH` reads a protected signing configuration and a grant definition. `backup` and `restore` use the broker's archive workflows. See the [AWS runbook](/events/aws#back-up-and-restore) for the full commands.
+
+## Nabedra Monitor
+
+`nabedra-monitor` 0.1.0 runs on Linux. To install it, see the [Monitor quickstart](/monitor/quickstart).
+
+- With `--config FILE`, a command works on that file. `run` requires it.
+- Without it, commands act on the installed service's `/etc/nabedra-monitor/monitor.json` and need root, except `metrics`, `target` with no options, and `config show`.
+- `init`, `start`, `stop`, and `uninstall` always act on the systemd service and need root.
+- `nabedra-monitor --version` prints the version, and `--help` on every command describes each of its options.
+
+| Command | Purpose |
+| --- | --- |
+| `init [FILE]` or `init [--url URL] [--token TOKEN] [--table NAME] [--name NAME] [--preset PRESET] [--database NAME] [--ca-file FILE]` | Check the target, prepare the table, and install and start the systemd service, from a config file or from options. `FILE` cannot be combined with the options. `--url` and the token are asked for on a terminal when absent. Without `--token`, `NABEDRA_TOKEN` is read, which `sudo` passes on only with `--preserve-env=NABEDRA_TOKEN`. `--preset` is `minimal`, `standard` (default), or `full`, and `--table` defaults to `monitor`. See [Install the service](/monitor/service#install-the-service). |
+| `start` | Start the service and enable it at boot. Also starts a service that stopped itself with exit status 78. |
+| `stop` | Stop the service and disable it at boot. |
+| `uninstall [--purge]` | Remove the service. Without `--purge`, the configuration, the token, and the state are kept. Also available as `delete` and `remove`. See [Remove the service](/monitor/service#remove-the-service). |
+| `status [--json]` | Show whether the monitor runs, its last write, and its counters. See [Read status](/monitor/troubleshooting#read-status). |
+| `run --config FILE` | Run in the foreground, for systemd or containers. |
+| `metrics [CATEGORY] [--json]` | List each category's columns with type and unit, and a `NOTE` when a column is written only under a condition. `exec` is listed as `exec_<name>` until a config declares its columns. With a valid config, also whether each is on, its interval, table, and written name. Works without a config. See [Metrics reference](/monitor/metrics). |
+| `enable CATEGORY [--every DURATION] [--table NAME] [--top N]` | Turn a category on, with the settings it had when it was turned off. `--top` applies to `process` only, from 1 to 1,024. |
+| `disable CATEGORY` | Turn a category off. Its settings are kept, with `"enabled": false`, for a later `enable`. |
+| `every DURATION` or `every CATEGORY DURATION` | Set the default interval, or the interval of one category that is on. Categories with their own `every` keep theirs. |
+| `rename COLUMN NEW_NAME` | Write a column under another name. `COLUMN` is the default or the current name. Renaming it back to its default name removes its `rename` entry. |
+| `target [--url URL] [--token TOKEN] [--table NAME] [--database NAME] [--ca-file FILE] [--drop-buffer]` | Without options, print the URL, database, and table. With options, check that the target accepts writes, prepare the tables, and save the change, or refuse with the reason followed by `The configuration was not changed`. Without `--token`, the stored token is kept as it is. `--table` sets the table of every category without a table of its own. An empty `--database` or `--ca-file` removes it. `--drop-buffer` discards every buffered row. |
+| `config show` | Print the configuration with the token redacted. |
+| `config edit` | Edit the configuration in `$VISUAL` or `$EDITOR` and apply it. |
+| `config validate FILE` | Check a file, including that its token can be read, without applying it or contacting the target. |
+| `config apply FILE` | Replace the configuration with a file, after preparing the tables. |
+| `test [--send]` | Sample every enabled category once and print the rows as JSON, grouped by table. If a category fails, print each error once instead and exit with status 1. `--send` also writes the rows to the target. |
+| `doctor` | Check procfs, the target, authorization, and each table, with the columns to add and estimated rows per day. |
+
+`nabedra-monitor` exits with status 0 on success, 2 for a usage error or a config that is missing, unreadable, or invalid, 1 for other errors, and 78 when `run` stops itself after a rejected token or a refused table. See [Configure Monitor](/monitor/configuration) for what each change does.

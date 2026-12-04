@@ -1,0 +1,148 @@
+---
+title: "Monitor quickstart"
+sidebarTitle: "Quickstart"
+description: "Install Nabedra Monitor on a Linux host, send its metrics to an OLAP table, and query the rows."
+---
+
+Nabedra Monitor is one Linux binary that reads host metrics from procfs and sysfs and writes them to a table in Nabedra OLAP. It needs a database URL and a data token. Everything else has a default: the `standard` set of metric categories, sampled and sent once a minute, written to one table named `monitor`.
+
+Nabedra Monitor 0.1.0 has no published release, package, or container image yet. Build it from its repository. These pages describe the code in that repository, checked against Nabedra Database 0.5.1.
+
+You need:
+
+- Linux. Monitor runs only on Linux.
+- Rust 1.94.1 or newer, for example from [rustup](https://rustup.rs), and a C compiler.
+- A Nabedra Database 0.5.1 OLAP server and its data token. To start one on this machine at `http://127.0.0.1:8000`, follow the **OLAP with S3** tab of the database [quickstart](/guides/quickstart) up to its readiness check. It needs an S3 bucket.
+- Python 3.11 or newer, to query the rows at the end. Substitute your Python executable for `python3.11` if you use a newer version.
+
+<Steps>
+<Step title="Install the binary">
+
+```bash
+cargo install --locked --git https://github.com/nabedra/monitor
+nabedra-monitor --version
+```
+
+The second command prints `nabedra-monitor 0.1.0`.
+
+</Step>
+<Step title="Write the configuration">
+
+In an empty directory, export the server's data token, which is the `NABEDRA_TOKEN` the server was started with, and save this file as `monitor.json`. Use your server's origin if it is not `http://127.0.0.1:8000`.
+
+```bash
+export NABEDRA_TOKEN='<your-data-token>'
+```
+
+```json monitor.json
+{
+  "target": { "url": "http://127.0.0.1:8000", "token": "${NABEDRA_TOKEN}" }
+}
+```
+
+Monitor replaces `${NABEDRA_TOKEN}` with the environment variable when it reads the file, so the token never needs to be written in it. Remote targets must use HTTPS. Plain HTTP is accepted only on loopback.
+
+</Step>
+<Step title="Check the file and the target">
+
+```bash
+nabedra-monitor config validate monitor.json
+nabedra-monitor doctor --config monitor.json
+```
+
+`config validate` prints `Configuration is valid`. `doctor` checks that the token can create tables and shows what will happen to the table:
+
+```text
+Config is valid. Linux procfs is readable.
+Target is ready. Authentication and table creation work.
+{
+  "authenticated": true,
+  "can_create_tables": true,
+  "max_batch_rows": 10000,
+  "max_request_bytes": 8388608,
+  "ready": true
+}
+TABLE                    STATE                ADDS       FREE  EST. ROWS/DAY
+monitor                  will be created         0         48          34560
+```
+
+`ADDS` is the number of columns the monitor will add to an existing table, `FREE` is the number of columns the table still has room for, and `EST. ROWS/DAY` estimates how many rows this host adds per day. If either command fails, look up its message in [Troubleshooting](/monitor/troubleshooting#errors-and-fixes).
+
+To see the rows before anything is written, run `nabedra-monitor test --config monitor.json`. It samples every enabled category once and prints the rows as JSON, grouped by table, without sending them. A metric the monitor cannot read on this host is left out of its row.
+
+</Step>
+<Step title="Start the monitor">
+
+```bash
+nabedra-monitor run --config monitor.json
+```
+
+The monitor runs in the foreground and prints only errors, so it stays silent while writes succeed. The first rows are written within a minute. Leave it running and open a new terminal in the same directory.
+
+```bash
+nabedra-monitor status --config monitor.json
+```
+
+After the first write, `status` shows when it happened and how many rows were sent:
+
+```text
+Running       yes
+Target        http://127.0.0.1:8000
+Database      (default)
+Last write    2026-12-04T17:31:30.289+00:00
+Rows sent     24
+Rows dropped  0
+Buffered rows 0
+Errors        0
+```
+
+Each minute adds one row for each of `cpu`, `memory`, `pressure`, `system`, and `agent`, and one row per mount, disk, and network interface, so the count differs between hosts.
+
+</Step>
+<Step title="Query the rows">
+
+In that terminal, install the Python client and export the same token.
+
+```bash
+python3.11 -m venv .venv
+.venv/bin/python -m pip install 'nabedra==0.5.1'
+export NABEDRA_TOKEN='<your-data-token>'
+```
+
+Start `.venv/bin/python` and read the latest memory row.
+
+```python
+from nabedra import Database, col
+
+db = Database("http://127.0.0.1:8000", mode="olap")
+monitor = db.table("monitor")
+rows = (
+    monitor.where(col("category") == "memory")
+    .select("ts", "host", "memory_used_pct", "cpu_used_pct")
+    .order_by("ts", desc=True)
+    .limit(1)
+    .collect()
+)
+print(rows)
+```
+
+The output shows one row, with your host name and values:
+
+```text
+[{'ts': 1796405489693, 'host': 'web-1', 'memory_used_pct': 6.46075606200235, 'cpu_used_pct': None}]
+```
+
+Every category writes to the same table. A row carries the columns of its own category, so `cpu_used_pct` is `None` in a `memory` row. `ts` is in Unix milliseconds. To query over HTTP instead, see the [Database HTTP API](/reference/database-http).
+
+</Step>
+</Steps>
+
+Press Ctrl-C in the first terminal to stop the monitor. Rows that were not yet sent stay in its disk buffer and are sent when it starts again.
+
+The monitor keeps every row it writes. Nabedra Database cannot expire rows yet, so the table grows until you drop it. To remove the tutorial table, stop the monitor first, then run `monitor.drop()` in Python. See [Tables and columns](/monitor/tables#how-long-rows-are-kept-retention).
+
+## Next steps
+
+- [Run Monitor as a service](/monitor/service) under systemd, in a container, or on EC2.
+- [Choose what to collect and how often](/monitor/configuration).
+- Look up every [category and column](/monitor/metrics).
