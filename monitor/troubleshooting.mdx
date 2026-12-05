@@ -1,0 +1,167 @@
+---
+title: "Delivery and troubleshooting"
+sidebarTitle: "Troubleshooting"
+description: "Read Monitor's status, understand retries, the disk buffer, and dropped rows, restart a monitor that stopped itself, and fix the errors it reports."
+---
+
+Monitor writes every sampled row to a disk buffer first, then sends it. While the target cannot take rows, they wait in the buffer and the monitor keeps retrying. Rows are dropped only in the cases listed on this page. Every dropped row is counted in `status`, which shows the most recent reason. Only a killed process can lose rows without counting them, as described in [What a stop keeps](#what-a-stop-keeps).
+
+Start with `status`. If you have a message to look up, go to [Errors and fixes](#errors-and-fixes).
+
+## Read status
+
+```bash
+nabedra-monitor status --config monitor.json   # a monitor started with run
+sudo nabedra-monitor status                     # the installed service
+```
+
+```text
+Running       yes
+Target        https://db.example.com
+Database      (default)
+Last write    2026-12-04T17:35:07.412+00:00
+Rows sent     144
+Rows dropped  96
+Last drop     96 rows at 2026-12-04T17:35:02.694+00:00: the buffer was cleared because buffer.epoch changed (target --drop-buffer)
+Buffered rows 0
+Errors        10
+```
+
+| Line | Meaning |
+| --- | --- |
+| `Running` | Whether a monitor is running with this state directory. |
+| `Stopped` | Why the monitor [stopped itself](#when-the-monitor-stops-itself). Shown only while it is not running. |
+| `Next` | What to do about `Stopped`. |
+| `Target`, `Database` | Where rows are sent. `(default)` means no database name is set. |
+| `Last write` | When rows were last written, or `none`. |
+| `Rows sent` | Rows the target confirmed. |
+| `Rows dropped` | Rows that were sampled and will never be sent. |
+| `Last drop` | How many rows were last dropped, when, and why. It stays until rows are dropped again, and is absent if no row was ever dropped. |
+| `Buffered rows` | Rows waiting in the disk buffer. A healthy monitor shows `0` between ticks. A count that stays above `0` means writes are failing or waiting: see `Last error`. |
+| `Errors` | Failed write attempts and other errors. |
+| `Last error` | The most recent error. It disappears after a successful write, unless a table is still refused, its columns keep changing, or its rows are waiting to be [dropped as no longer configured](/monitor/tables#rows-buffered-for-a-refused-table). |
+
+The counters are kept across restarts, and the running monitor updates them every second. `status --json` prints the same values, with `halted` for `Stopped`, `last_drop` with `reason`, `rows`, and `at_ms`, and times in Unix milliseconds. It adds `buffered_bytes`, `send_ms` (how long the last write took), and `updated_ms` (when the status was last updated).
+
+The service also writes each error to the systemd journal, which `sudo journalctl -u nabedra-monitor` shows. A monitor started with `run` writes them to standard error.
+
+## How rows are delivered
+
+At each tick, the monitor samples the categories that are due, writes their rows to the disk buffer, and sends them. A retried write is never applied twice, even when a reply is lost or the monitor restarts in the middle of a write.
+
+| What happens | What the monitor does |
+| --- | --- |
+| The target cannot be reached: connection refused, DNS or TLS failure, timeout, HTTP 429 or 5xx, or a reply that leaves the outcome uncertain. | Retries for as long as it lasts, waiting 1 second at first and doubling up to 4 minutes, plus a random delay of up to a quarter of that. The first write after the target returns can wait that long. Rows wait in the buffer. |
+| The server reports that it is out of capacity (HTTP 413 `worker resource limit exceeded` or `worker storage capacity unavailable`). | Keeps the rows and retries for as long as it lasts. |
+| A request is too large for the server. | Splits it and sends the halves. |
+| Another client drops the table or changes its columns during a write. | Prepares the table again and resends the rows. If that is refused too, the table waits with its own backoff while other tables' rows keep going. |
+| The token is rejected (HTTP 401 or 403), or the table cannot hold the rows. | Retries with backoff, and [stops](#when-the-monitor-stops-itself) if this lasts 10 minutes. |
+| The server rejects the rows themselves. | Drops that batch, counts it, and carries on. See [When rows are dropped](#when-rows-are-dropped). |
+
+## When the monitor stops itself
+
+A rejected token or a refused table cannot be fixed by retrying. If the token stays rejected, or a table stays refused, for 10 minutes since the first rejection, with no row written to any table, the monitor stops at its next failed retry, with exit status 78. Because retries back off to 4 minutes, that is usually within 15 minutes of the first rejection. Changing the config starts the 10 minutes again. While rows still reach another table, a refused table does not stop the monitor: its rows stay buffered until the table accepts them, the buffer limit drops them, or, when no category writes to that table any more, they are [dropped after 30 minutes](/monitor/tables#rows-buffered-for-a-refused-table). When the monitor stops, its buffered rows stay on disk, and it prints why and what to do:
+
+```text
+nabedra-monitor: stopped: Nabedra rejected the token (HTTP 401 unauthorized) for 10 minutes. 96 buffered rows are kept on disk and will be sent once this is fixed. "target.token" comes from the environment variable NABEDRA_TOKEN: start the monitor again with a valid token in NABEDRA_TOKEN.
+```
+
+The last sentence depends on how the config gives the token:
+
+| Token | Advice |
+| --- | --- |
+| `"token": "${NAME}"` | `"target.token" comes from the environment variable NAME: start the monitor again with a valid token in NAME.` |
+| `token_file` | `Put a valid token in the file that "target.token_file" names, then start the monitor again.` |
+| A literal `token` in a file of your own | ``Set a valid token with `nabedra-monitor --config monitor.json target --token TOKEN`, then start the monitor again.`` The path is the config file's. |
+| The installed service | ``Set a valid token with `nabedra-monitor target --token TOKEN` as root, then start the monitor again.`` |
+
+`status` shows the reason on a `Stopped` line:
+
+```text
+Running       no
+Stopped       Nabedra rejected the token (HTTP 401 unauthorized) for 10 minutes
+Next          Fix the cause, then start "nabedra-monitor run" again. Buffered rows are kept
+```
+
+For a refused table, the reason is the [table refusal](/monitor/tables#when-monitor-refuses-a-table) followed by `(refused for 10 minutes)`, and the advice is `Fix the table in Nabedra or change the table or column names in the config, then start the monitor again.`
+
+Fix the cause, then start the monitor:
+
+- **Rejected token.** Set the token the target accepts, as the message says. Run `target --token`, or fix the environment variable or token file that the config refers to.
+- **Refused table.** Fix the table, or change `target.table`, a category's `table`, or `rename` in the config. Rows already buffered for the refused table wait until it accepts them. If no category writes to it any more, they are [dropped after 30 minutes](/monitor/tables#rows-buffered-for-a-refused-table). Once the config names tables the target accepts, `target --drop-buffer` discards every buffered row at once.
+- **Service.** Run `sudo nabedra-monitor start`. systemd does not restart the service after exit status 78 and shows it as failed until then. `Next` says `run "nabedra-monitor start"`.
+- **Foreground or container.** Run `nabedra-monitor run` again. In a container, which has exited, read the reason with your platform's logs, such as `docker logs nabedra-monitor`. Update the secret or the mounted config file and recreate the container, as in [Run in a container](/monitor/service#run-in-a-container). A restarted monitor stops again after another 10 minutes if the cause remains.
+
+## The disk buffer
+
+The buffer holds rows that are not yet confirmed. `buffer.max_disk`, `"64MiB"` by default and at least `"1MiB"`, bounds the disk space its directory uses, counted in whole filesystem blocks. `doctor` estimates how many rows a day each table receives, which helps size the buffer for the outage you want to ride out.
+
+When a new batch does not fit, the monitor drops the oldest buffered rows to make room, so after an outage longer than the buffer holds, the rows from its start are missing and the most recent rows arrive. The batch being sent is never dropped while its request is in flight. Lowering `buffer.max_disk` below what is buffered drops the oldest rows at once.
+
+The buffer is in the state directory: `$NABEDRA_MONITOR_STATE` when it is set, as in the container image, `/var/lib/nabedra-monitor` for the service and any monitor run as root, and otherwise `$XDG_STATE_HOME/nabedra-monitor` or `~/.local/state/nabedra-monitor`. `status` reads the same directory, so run it as the same user with the same environment as the monitor.
+
+## When rows are dropped
+
+Every dropped row is counted in `Rows dropped`. `Last drop` gives the most recent reason:
+
+| `Last drop` reason | Cause |
+| --- | --- |
+| `the buffer was full (buffer.max_disk), so the oldest buffered rows were dropped to make room for new ones` | The target was unavailable longer than the buffer holds. |
+| `the buffer was full (buffer.max_disk) and only the batch being written could have made room, so new rows were dropped` | The buffer is too small for more than the batch in flight. Raise `buffer.max_disk`. |
+| `buffer.max_disk was lowered, so the oldest buffered rows were dropped` | A smaller limit was applied. |
+| `the buffer was cleared because buffer.epoch changed (target --drop-buffer)` | You ran `target --drop-buffer`. |
+| `rows of table "monitor" do not fit in the buffer (buffer.max_disk) or in one request` | A single row is larger than the buffer or a request, or the buffer cannot take the batch at all. |
+| `batch of 12 rows rejected by Nabedra (...)` | The server rejected the rows themselves, for example a value of the wrong type after the table was checked again, or a single row of 1 MiB or more. |
+| `batch of 12 rows conflicts with stored rows (...)` | Rows with the same keys are already stored with other values. |
+| `batch of 1 rows dropped: Nabedra refused it for 30 minutes (...)` | A single small row was refused as too large for 30 minutes. |
+| `batch of 12 rows dropped: table "monitor" did not match the rows for 30 minutes although it was prepared again each time (...)` | Another client kept changing the table's columns for 30 minutes. |
+| `rows for table "monitor" were dropped: the table is no longer configured (no category writes to it) and the target refused it for 30 minutes (...)` | The table was refused, and the config was changed so that no category writes to it. See [Rows buffered for a refused table](/monitor/tables#rows-buffered-for-a-refused-table). Every buffered row of that table is dropped. |
+| `the disk buffer failed while sampled rows were being written to it` | The buffer's disk failed. The monitor exits with an error, and the service restarts it. |
+
+The text in parentheses is the server's reply. Reasons never contain row data or the token. The 30-minute periods count again from zero when the monitor restarts.
+
+## What a stop keeps
+
+`SIGTERM` or `SIGINT`, such as Ctrl-C or `systemctl stop`, ends the monitor within about 5 seconds after it finishes the tick it is sampling. A tick with `check` or `exec` can take up to their `timeout` to finish. The monitor buffers that tick, sends what it can for up to 3 seconds, and leaves the rest in the buffer for the next start. If it is still waiting for a reply when it exits, it prints `nabedra-monitor: stopped without waiting for the reply to a write; its rows stay buffered and are sent again at the next start`, which needs no action.
+
+If the process is killed or the host loses power, only the rows of the tick being sampled at that moment can be lost without being counted.
+
+## Errors and fixes
+
+### While the monitor runs
+
+These appear in `status` as `Last error` and in the log. Errors from writes start with `write: `, errors from applying an edited config with `reload: `, errors from the buffer with `spool enqueue: `, and errors from sampling with the category's name. The table quotes them without that prefix, except where it shows it.
+
+| Message | Fix |
+| --- | --- |
+| `Nabedra rejected the token (HTTP 401 unauthorized)` | Use the target's data token, or the application token for a gateway. Check `target.database` for a gateway. |
+| `Nabedra refused the request before reading it: HTTP 403 (...): ...` or `Nabedra HTTP 403 (...)` | The target or a gateway refused the token. Fix it as for a rejected token. |
+| `Nabedra connection failed before a reply was verified` | Check `target.url`, the network, and TLS. For a private CA, set `target.ca_file`. Rows wait in the buffer. |
+| `Nabedra returned an invalid HTTP 502 operation reply` | Something between the monitor and the database, such as a proxy, answered instead of it. The monitor retries. Check that `target.url` reaches the database or gateway. |
+| `table "monitor": ...` | The table cannot hold the rows. See [When Monitor refuses a table](/monitor/tables#when-monitor-refuses-a-table). |
+| `... No category in the configuration writes to table "monitor" any more: its buffered rows are dropped once it has been refused for 30 minutes` | The rows buffered for a table the config no longer uses wait to be dropped. No action is needed. To discard them now, run `target --drop-buffer`. |
+| `table "monitor" kept changing while the monitor reconciled it` or `Nabedra did not confirm the entire batch` | The monitor retries. No action is needed unless it persists. |
+| `Nabedra could not take 12 rows now; they stay buffered and are retried (...)` | The server refused the request for now. No action is needed unless it persists. |
+| `spool enqueue: 3 rows of table "monitor" were dropped: they do not fit in the buffer (buffer.max_disk) or in one request` | Rows too large for the buffer or a request were dropped. Raise `buffer.max_disk`, or narrow the category that writes such rows. |
+| `reload: ...` | An edited config file is invalid. The monitor keeps its previous configuration. Fix the file, or check it with `config validate`. |
+| `cpu: cannot read proc/stat: ...`, `exec: exec command timed out`, or another error that starts with a category | That category could not be sampled at a tick. It has no rows for that tick, and they are not counted as dropped. The other categories are not affected. |
+
+### From commands and at startup
+
+| Message | Fix |
+| --- | --- |
+| `io: Connection refused (os error 111)` from `doctor`, `target`, or `init` | The target is not listening at `target.url`. |
+| `target readiness returned HTTP 503 Service Unavailable` | The server is not ready yet. Check it with its `/health/ready` endpoint. |
+| `monitor.json: "target.token": missing environment variable NABEDRA_TOKEN` | Export the variable in the environment that runs the command. |
+| `monitor.json: "target.url" must use HTTPS except on loopback` | Use an `https://` URL. |
+| `could not lock /var/lib/nabedra-monitor: Resource temporarily unavailable (os error 11)` | Another monitor uses the same state directory. Stop it, or give each monitor its own directory. |
+| `cannot use the state directory /var/lib/nabedra-monitor: Permission denied (os error 13). ...` | The state directory is not writable by the user the monitor runs as, which the message names. Fix its owner or mode, or set `NABEDRA_MONITOR_STATE` to another directory. In a container, see [Run in a container](/monitor/service#run-in-a-container). |
+| `... The configuration was not changed` | A command refused a change, for example a table that conflicts with it, or a `target` that is unreachable or rejects the token. The file is as it was. |
+| `systemd is required for init and service commands. Use nabedra-monitor run --config FILE` | Run the monitor in the foreground or in a container. |
+| `service stopped during installation. Check journalctl -u nabedra-monitor` | Read the reason with `sudo journalctl -u nabedra-monitor`, fix it, and run `sudo nabedra-monitor start`. |
+| `this service command requires root` or `updating the installed config requires root` | Use `sudo`, or pass `--config FILE` to change a file of your own. |
+| `nabedra-monitor is already installed. Use config apply or uninstall first` | Change the installed service with `config apply FILE`, or remove it with `uninstall`. |
+| `/etc/nabedra-monitor/monitor.json was kept by a previous uninstall. ...` | Reuse it with `sudo nabedra-monitor init /etc/nabedra-monitor/monitor.json`, or run `sudo nabedra-monitor uninstall --purge` first. |
+| `the monitor buffer at ... was written by an earlier nabedra-monitor build and this version cannot read it. ...`, `... was written by a newer nabedra-monitor ...`, or `the monitor buffer index ... is damaged ...` | Follow the instructions in the message. Deleting the directory discards its unsent rows. |
+
+`nabedra-monitor` exits with status 0 on success, 2 for an invalid command or config, 1 for other errors, and 78 when a running monitor stops itself. See the [command reference](/reference/cli#nabedra-monitor).

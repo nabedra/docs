@@ -1,0 +1,327 @@
+---
+title: "Metrics reference"
+sidebarTitle: "Metrics"
+description: "Look up every category Monitor collects, its columns with type and unit, which preset turns it on, its options, and when a metric can be empty."
+---
+
+Monitor groups metrics in categories. Each enabled category writes one row each time it is sampled, as often as its `every` says, or one row per entity such as a mount or a disk, and each metric is a column named `<category>_<metric>`. The tables on this page come from `nabedra-monitor metrics --json` of unreleased Monitor 0.1.0.
+
+To list the columns on your host, run `nabedra-monitor metrics`, or `nabedra-monitor metrics CATEGORY` for one category. It works without a config file or token. With a valid config, the installed one or the file given with `--config FILE`, it also lists the label columns and shows whether each category is on, its interval, its table, and the name each column is written under after `rename`:
+
+```text
+CATEGORY  COLUMN                     TYPE     UNIT         ON   EVERY  TABLE                WRITTEN AS                 NOTE
+cpu       cpu_core                   utf8                  yes  1m     monitor              -                          only with per_core
+cpu       cpu_user_pct               float64  pct          yes  1m     monitor              cpu_user_pct
+cpu       cpu_load1                  float64               yes  1m     monitor              cpu_load1                  empty on the per-core rows
+```
+
+`NOTE` says when a column is written only under a condition. `-` under `WRITTEN AS` means the column is not written with this config. `exec` is listed as `exec_<name>`, with the note `its columns come from "collect.exec.columns" in the config`, until a config declares them. `--json` prints the same rows as JSON, with the note in `note`.
+
+The columns every row carries, `id`, `ts`, `host`, `category`, `name`, and the labels, are described in [Tables and columns](/monitor/tables#row-layout). A table holds at most 128 columns; see [Give a category its own table](/monitor/tables#give-a-category-its-own-table).
+
+## Categories
+
+| Category | Included from preset | Rows per tick | Options |
+| --- | --- | --- | --- |
+| [`cpu`](#cpu) | `minimal` | One for the whole host, plus one per core with `per_core` | `per_core` |
+| [`memory`](#memory) | `minimal` | One | None |
+| [`pressure`](#pressure) | `minimal` | One | None |
+| [`system`](#system) | `minimal` | One | None |
+| [`fs`](#fs) | `minimal` | One per mount | `include`, `exclude` |
+| [`disk`](#disk) | `standard` | One per disk | `include`, `exclude` |
+| [`net`](#net) | `standard` | One per network interface | `include`, `exclude` |
+| [`agent`](#agent) | `standard` | One | None |
+| [`tcp`](#tcp) | `full` | One | None |
+| [`cgroup`](#cgroup) | `full` | One, or one per child group with `children` | `children` |
+| [`process`](#process) | `full` | The top 10 processes by default | `top`, `by`, `match` |
+| [`check`](#check) | None | One per target | `targets`, `timeout` |
+| [`exec`](#exec) | None | One per output line | `command`, `columns`, `timeout`, `format` |
+
+`standard` is the default preset. The [presets](/monitor/configuration#choose-what-to-collect) build on each other, and `full` also sets `per_core` for `cpu` unless the config sets it. Set options in the category's object under `collect`, next to `every`, `table`, and `only`.
+
+Units: `pct` is a percentage from 0 to 100, `per_s` and `bytes_per_s` are averages over the time since the previous sample, `unix_ms` is milliseconds since the Unix epoch, and the other units name what is counted. A column without a unit holds a name, an ID, a flag, a load average, or an `exec` value.
+
+## Empty metrics
+
+A metric the monitor cannot read is left out of the row, so it reads back as null. Null means "not known": a file or counter that is missing or cannot be parsed, a value the kernel does not give, or a rate without an earlier sample. `0` means the value was read and is zero, such as a counter that did not move.
+
+Rates have a value only once there is an earlier sample. At startup, the monitor samples the categories with rates once without writing rows, so their first rows have rates. A disk, interface, cgroup, or process that appears later has empty rates in its first row.
+
+The columns that tell rows apart, `cpu_core` on per-core rows, `fs_mount`, `disk_device`, `net_interface`, `cgroup_path`, `process_pid` with `process_name`, and `check_name`, always have a value, and so do `fs_fstype`, `fs_readonly`, `system_arch`, `system_agent_version`, `check_kind`, `check_target`, `check_up`, and `check_latency_ms`. The other metrics can be empty:
+
+| Category | Can be empty | When |
+| --- | --- | --- |
+| `cpu` | The `_pct` shares, `cpu_ctx_switches_s`, `cpu_interrupts_s` | Before the first interval, or when `/proc/stat` lacks the counter. A share the kernel does not count, such as `steal` on old kernels, is empty on its own. |
+| `cpu` | `cpu_load1`, `cpu_load5`, `cpu_load15`, `cpu_procs_running`, `cpu_procs_blocked` | `/proc/loadavg` or the line in `/proc/stat` is missing. Always empty on [per-core rows](#cpu). |
+| `memory` | Every metric | Its `/proc/meminfo` or `/proc/vmstat` line is missing, for example `memory_oom_kills` before Linux 4.13, or `memory_used_b` and `memory_used_pct` without `MemTotal`. `memory_major_faults_s` is empty before the first interval. |
+| `pressure` | Every metric | The kernel has no `/proc/pressure` files, before Linux 4.20 or with pressure stall information turned off, or a line cannot be parsed. |
+| `system` | Every metric except `system_arch` and `system_agent_version` | Its file in `/proc` is missing or cannot be parsed. |
+| `fs` | `fs_total_b`, `fs_used_b`, `fs_free_b`, `fs_used_pct`, `fs_inodes_used_pct` | The mount cannot be measured, or, in a container, the host's root is not mounted, as described in [Observe the host from a container](/monitor/service#observe-the-host-from-a-container). `fs_used_pct` is also empty for a filesystem without blocks, and `fs_inodes_used_pct` for one without an inode count, such as btrfs. |
+| `disk`, `net` | Every rate | In the first row of a device or interface, when its counter is missing from a short `/proc/diskstats` or `/proc/net/dev` line, and after a counter went backwards. `disk_queue_depth` is empty when it is missing. `disk_await_ms` is `0` when no request completed. |
+| `tcp` | `tcp_established`, `tcp_time_wait`, `tcp_close_wait`, `tcp_listen` | `/proc/net/tcp` and `/proc/net/tcp6` cannot be read. `tcp_established` and `tcp_time_wait` then come from `/proc/net/snmp` and `/proc/net/sockstat` if they can. |
+| `tcp` | `tcp_retrans_s`, `tcp_resets_s`, `tcp_active_opens_s` | Before the first interval, or without `/proc/net/snmp`. |
+| `cgroup` | Every metric except `cgroup_path` | Its control file is missing, as when a controller is not enabled for the group. `cgroup_cpu_limit_cores`, `cgroup_mem_limit_b`, and `cgroup_mem_used_pct` are empty when the group has no limit. Rates are empty before the first interval. |
+| `process` | Every metric except `process_pid` and `process_name` | The file cannot be read, as for another user's process without the extra capabilities. `process_cpu_pct`, `process_read_bps`, and `process_write_bps` are empty in a process's first row. `process_cmd` is an empty string for a kernel thread. |
+| `check` | `check_status`, `check_cert_days_left` | `check_status` for a TCP target or when no HTTP reply arrived. `check_cert_days_left` unless an HTTPS certificate was read. `check_error` is an empty string when the check succeeded. |
+| `exec` | Any declared column | The output line does not give it. |
+| `agent` | `agent_cpu_pct`, `agent_rss_b` | `/proc/self/stat` cannot be read. |
+
+## cpu
+
+Read from `/proc/stat` and `/proc/loadavg`. The percentages are shares of CPU time since the previous sample: `cpu_user_pct` includes `nice` time, `cpu_irq_pct` includes soft interrupts, and `cpu_used_pct` is `100 - cpu_idle_pct`.
+
+`per_core` is `false` by default except in the `full` preset. With `"per_core": true`, the category still writes its whole-host row, with `cpu_core` empty, and adds one row per core with `cpu_core` set to the kernel's name for it, such as `cpu0`. A host with 16 cores writes 17 `cpu` rows per tick. The CPU time shares are on every row. The host's own metrics, `cpu_load1`, `cpu_load5`, `cpu_load15`, `cpu_procs_running`, `cpu_procs_blocked`, `cpu_ctx_switches_s`, and `cpu_interrupts_s`, are on the whole-host row only and empty on the per-core rows. To read the host's figures, filter on `cpu_core` being null.
+
+| Column | Type | Unit |
+| --- | --- | --- |
+| `cpu_core`, only with `per_core` | `utf8` |  |
+| `cpu_user_pct` | `float64` | `pct` |
+| `cpu_system_pct` | `float64` | `pct` |
+| `cpu_iowait_pct` | `float64` | `pct` |
+| `cpu_steal_pct` | `float64` | `pct` |
+| `cpu_irq_pct` | `float64` | `pct` |
+| `cpu_idle_pct` | `float64` | `pct` |
+| `cpu_used_pct` | `float64` | `pct` |
+| `cpu_load1`, empty on the per-core rows | `float64` |  |
+| `cpu_load5`, empty on the per-core rows | `float64` |  |
+| `cpu_load15`, empty on the per-core rows | `float64` |  |
+| `cpu_procs_running`, empty on the per-core rows | `int64` | `processes` |
+| `cpu_procs_blocked`, empty on the per-core rows | `int64` | `processes` |
+| `cpu_ctx_switches_s`, empty on the per-core rows | `float64` | `per_s` |
+| `cpu_interrupts_s`, empty on the per-core rows | `float64` | `per_s` |
+
+## memory
+
+Read from `/proc/meminfo` and `/proc/vmstat`. `memory_used_b` is total minus available memory, and `memory_used_pct` is that share of the total. `memory_oom_kills` is the kernel's count of out-of-memory kills since boot.
+
+| Column | Type | Unit |
+| --- | --- | --- |
+| `memory_total_b` | `int64` | `bytes` |
+| `memory_used_b` | `int64` | `bytes` |
+| `memory_available_b` | `int64` | `bytes` |
+| `memory_cached_b` | `int64` | `bytes` |
+| `memory_buffers_b` | `int64` | `bytes` |
+| `memory_used_pct` | `float64` | `pct` |
+| `memory_swap_used_b` | `int64` | `bytes` |
+| `memory_swap_total_b` | `int64` | `bytes` |
+| `memory_major_faults_s` | `float64` | `per_s` |
+| `memory_oom_kills` | `int64` | `kills` |
+
+## pressure
+
+Pressure stall information from `/proc/pressure`: the share of the last 10 seconds in which some or all tasks waited for CPU, I/O, or memory.
+
+| Column | Type | Unit |
+| --- | --- | --- |
+| `pressure_cpu_some_pct` | `float64` | `pct` |
+| `pressure_io_some_pct` | `float64` | `pct` |
+| `pressure_io_full_pct` | `float64` | `pct` |
+| `pressure_mem_some_pct` | `float64` | `pct` |
+| `pressure_mem_full_pct` | `float64` | `pct` |
+
+## system
+
+Host facts and totals. `system_os` is the kernel's type, such as `Linux`, not the distribution. `system_boot_ts` is the boot time in Unix milliseconds, `system_procs` counts processes, and `system_agent_version` is the Monitor version.
+
+| Column | Type | Unit |
+| --- | --- | --- |
+| `system_uptime_s` | `float64` | `s` |
+| `system_boot_ts` | `int64` | `unix_ms` |
+| `system_os` | `utf8` |  |
+| `system_kernel` | `utf8` |  |
+| `system_arch` | `utf8` |  |
+| `system_cpus` | `int64` | `cores` |
+| `system_procs` | `int64` | `processes` |
+| `system_threads` | `int64` | `threads` |
+| `system_fds_used` | `int64` | `fds` |
+| `system_fds_max` | `int64` | `fds` |
+| `system_agent_version` | `utf8` |  |
+
+## fs
+
+One row per mounted filesystem, from the mount table and `statvfs`. As `df` reports it, `fs_free_b` is the space available to unprivileged users, and `fs_used_pct` is used space as a share of used space plus that free space. By default, pseudo and memory filesystems other than `/` are skipped: `proc`, `sysfs`, `cgroup`, `cgroup2`, `devpts`, `mqueue`, `hugetlbfs`, `autofs`, `tracefs`, `debugfs`, `securityfs`, `configfs`, `fusectl`, `pstore`, `bpf`, `nsfs`, `rpc_pipefs`, `binfmt_misc`, `efivarfs`, `tmpfs`, `devtmpfs`, `ramfs`, and `squashfs`.
+
+| Option | Meaning |
+| --- | --- |
+| `include` | Patterns matched against the mount path, such as `["/", "/data/*"]`. Only matching mounts are reported, and the default skip list does not apply. |
+| `exclude` | Patterns of mounts to leave out. |
+
+In patterns, `*` matches any run of characters and `?` matches one.
+
+| Column | Type | Unit |
+| --- | --- | --- |
+| `fs_mount` | `utf8` |  |
+| `fs_fstype` | `utf8` |  |
+| `fs_total_b` | `int64` | `bytes` |
+| `fs_used_b` | `int64` | `bytes` |
+| `fs_free_b` | `int64` | `bytes` |
+| `fs_used_pct` | `float64` | `pct` |
+| `fs_inodes_used_pct` | `float64` | `pct` |
+| `fs_readonly` | `bool` |  |
+
+## disk
+
+One row per whole disk from `/proc/diskstats`. Partitions, which `/sys` identifies, are skipped. By default, `loop` and `ram` devices are skipped too. `include` and `exclude` match the device name, such as `["nvme*", "sd?"]`, and work as they do for `fs`.
+
+`disk_await_ms` is the average time per completed read or write, `disk_util_pct` is the share of time the disk was busy, and `disk_queue_depth` is the number of requests in flight when the sample was taken.
+
+| Column | Type | Unit |
+| --- | --- | --- |
+| `disk_device` | `utf8` |  |
+| `disk_reads_s` | `float64` | `per_s` |
+| `disk_writes_s` | `float64` | `per_s` |
+| `disk_read_bps` | `float64` | `bytes_per_s` |
+| `disk_write_bps` | `float64` | `bytes_per_s` |
+| `disk_await_ms` | `float64` | `ms` |
+| `disk_util_pct` | `float64` | `pct` |
+| `disk_queue_depth` | `int64` | `requests` |
+
+## net
+
+One row per network interface from `/proc/net/dev`, including `lo`. `include` and `exclude` match the interface name, such as `["eth*"]`, and work as they do for `fs`.
+
+| Column | Type | Unit |
+| --- | --- | --- |
+| `net_interface` | `utf8` |  |
+| `net_rx_bps` | `float64` | `bytes_per_s` |
+| `net_tx_bps` | `float64` | `bytes_per_s` |
+| `net_rx_pps` | `float64` | `per_s` |
+| `net_tx_pps` | `float64` | `per_s` |
+| `net_rx_errors_s` | `float64` | `per_s` |
+| `net_tx_errors_s` | `float64` | `per_s` |
+| `net_rx_drops_s` | `float64` | `per_s` |
+| `net_tx_drops_s` | `float64` | `per_s` |
+
+## agent
+
+The monitor's own counters: rows sent and dropped, bytes in the disk buffer, how long the last write took, errors, and its memory and CPU use. The row, drop, error, buffer, and write-time counters are the ones [`status --json`](/monitor/troubleshooting#read-status) reports. `agent_cpu_pct` is a share of one CPU.
+
+| Column | Type | Unit |
+| --- | --- | --- |
+| `agent_rows_sent` | `int64` | `rows` |
+| `agent_rows_dropped` | `int64` | `rows` |
+| `agent_buffered_b` | `int64` | `bytes` |
+| `agent_send_ms` | `int64` | `ms` |
+| `agent_errors` | `int64` | `count` |
+| `agent_rss_b` | `int64` | `bytes` |
+| `agent_cpu_pct` | `float64` | `pct` |
+
+## tcp
+
+Connection counts by state from `/proc/net/tcp` and `/proc/net/tcp6`, and per-second rates of retransmitted segments, sent resets, and active opens from `/proc/net/snmp`.
+
+| Column | Type | Unit |
+| --- | --- | --- |
+| `tcp_established` | `int64` | `connections` |
+| `tcp_time_wait` | `int64` | `connections` |
+| `tcp_close_wait` | `int64` | `connections` |
+| `tcp_listen` | `int64` | `sockets` |
+| `tcp_retrans_s` | `float64` | `per_s` |
+| `tcp_resets_s` | `float64` | `per_s` |
+| `tcp_active_opens_s` | `float64` | `per_s` |
+
+## cgroup
+
+The control group of the monitor's own process, from cgroup v2 or v1. In a container, that is the monitor's container. Under the systemd service, it is the service's own group. With `NABEDRA_MONITOR_ROOT` set, as described in [Observe the host from a container](/monitor/service#observe-the-host-from-a-container), it is the group of process 1 in that root.
+
+`cgroup_cpu_usage_pct` is usage as a share of the group's CPU limit, or of all CPUs without a limit, and `cgroup_throttled_pct` is the share of time the limit held the group back. `cgroup_cpu_limit_cores`, `cgroup_mem_limit_b`, and `cgroup_mem_used_pct` are empty when the group has no limit. `cgroup_oom_events` counts out-of-memory events on cgroup v2 and out-of-memory kills on v1.
+
+`children` is `false` by default. With `"children": true`, the category writes one row per direct child group instead, named in `cgroup_path`. A group without child groups then writes no rows.
+
+| Column | Type | Unit |
+| --- | --- | --- |
+| `cgroup_path` | `utf8` |  |
+| `cgroup_cpu_usage_pct` | `float64` | `pct` |
+| `cgroup_cpu_limit_cores` | `float64` | `cores` |
+| `cgroup_throttled_pct` | `float64` | `pct` |
+| `cgroup_mem_used_b` | `int64` | `bytes` |
+| `cgroup_mem_limit_b` | `int64` | `bytes` |
+| `cgroup_mem_used_pct` | `float64` | `pct` |
+| `cgroup_oom_events` | `int64` | `events` |
+| `cgroup_pids` | `int64` | `processes` |
+| `cgroup_io_read_bps` | `float64` | `bytes_per_s` |
+| `cgroup_io_write_bps` | `float64` | `bytes_per_s` |
+
+## process
+
+The busiest processes, one row each. `process_cpu_pct` is a share of all CPUs.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `top` | `10`, or `1024` with `match` | Number of processes to report, from 1 to 1,024. |
+| `by` | `"cpu"` | Rank by `"cpu"` or `"memory"`. |
+| `match` | None | A pattern or array of patterns matched against the process name, such as `"postgres*"`. Only matching processes are reported. The name is the one in `/proc/PID/stat`, which Linux cuts to 15 characters. |
+
+An unprivileged monitor cannot read every column of other users' processes. The installed service gains the capabilities to read them while `process` is on. See [Run Monitor as a service](/monitor/service#what-the-service-can-read).
+
+| Column | Type | Unit |
+| --- | --- | --- |
+| `process_pid` | `int64` |  |
+| `process_name` | `utf8` |  |
+| `process_cmd` | `utf8` |  |
+| `process_cpu_pct` | `float64` | `pct` |
+| `process_rss_b` | `int64` | `bytes` |
+| `process_threads` | `int64` | `threads` |
+| `process_fds` | `int64` | `fds` |
+| `process_read_bps` | `float64` | `bytes_per_s` |
+| `process_write_bps` | `float64` | `bytes_per_s` |
+| `process_uptime_s` | `float64` | `s` |
+
+## check
+
+Probes HTTP, HTTPS, and TCP endpoints, one row per target.
+
+```json
+"check": {
+  "targets": [
+    { "name": "api", "url": "https://api.example.com/health" },
+    { "name": "postgres", "tcp": "10.0.0.5:5432", "timeout": "500ms" }
+  ],
+  "timeout": "5s"
+}
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `targets` | Required | 1 to 32 targets. Each has a unique `name` of 1 to 128 bytes without control characters, and either a `url` with `http` or `https` and no user name, password, or fragment, or a `tcp` address as `host:port`. A target can set its own `timeout`. |
+| `timeout` | `"5s"` | Time for all targets together, as a whole number of `ms` or `s`, from `1ms` to `60s`. A target's own `timeout` can only shorten its share. |
+
+An HTTP target is up when it answers with a status from 200 to 399. Redirects are not followed. HTTPS uses the system's trusted certificates, and `check_cert_days_left` counts the whole days until the server's certificate expires. A TCP target is up when a connection opens.
+
+`check_kind` is `http`, also for HTTPS, or `tcp`. `check_target` is the URL without its query, or `tcp://host:port`. `check_status` is the HTTP status, and empty for TCP targets and when no HTTP reply arrived. `check_error` explains a failure, such as `probe timed out`, `HTTP request failed`, `TCP connection failed`, `TLS verification or handshake failed`, or `unexpected HTTP status`, and is an empty string on success. An HTTPS target can be up with `check_error` set to `TLS certificate expiry unavailable`. `check_latency_ms` is the time the probe took, also when it failed, and `check_cert_days_left` is empty unless an HTTPS certificate was read.
+
+| Column | Type | Unit |
+| --- | --- | --- |
+| `check_name` | `utf8` |  |
+| `check_kind` | `utf8` |  |
+| `check_target` | `utf8` |  |
+| `check_up` | `bool` |  |
+| `check_status` | `int64` | `http_status` |
+| `check_latency_ms` | `float64` | `ms` |
+| `check_cert_days_left` | `int64` | `days` |
+| `check_error` | `utf8` |  |
+
+## exec
+
+Runs a command at each tick and writes one row per line of its output.
+
+```json
+"exec": {
+  "command": ["/usr/local/bin/queue-depth"],
+  "columns": { "queue": "utf8", "depth": "int64" },
+  "timeout": "5s"
+}
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `command` | Required | The program and its arguments. It runs without a shell, with only `PATH` in its environment, no input, and its error output discarded. |
+| `columns` | Required | Column names and types: `utf8`, `int64`, `float64`, or `bool`. Names follow the [column name rule](/monitor/tables#name-rules). Each is written as `exec_` followed by the name. |
+| `format` | Unset | `"json"` for one JSON object per line, or `"key=value"` for space-separated pairs. Unset, a line that starts with `{` is read as JSON and any other line as pairs. |
+| `timeout` | `"5s"` | Time the command may run, as a whole number of `ms` or `s`, from `1ms` to `60s`. |
+
+For example, the lines `queue=orders depth=12` and `{"queue": "billing", "depth": 3}` give two rows. Keys that are not declared are ignored, and a declared column missing from a line is left empty.
+
+The category fails for that tick if the command exits unsuccessfully, takes longer than `timeout`, prints more than 64 KiB, 1,024 lines, or output that is not UTF-8, or prints a line that cannot be parsed, has none of the declared columns, or has a value that does not fit its type. The failure is counted in `status` as an error, and no rows are written for it.
+
+`nabedra-monitor metrics exec` lists the columns once the config declares them. Without a config that declares them, it lists `exec_<name>` with type `-`, also in `--json`.

@@ -1,7 +1,7 @@
 ---
 title: "Nabedra documentation"
 sidebarTitle: "Overview"
-description: "Query Nabedra from Python or TypeScript, run an in-memory cache, and publish and consume durable events."
+description: "Query Nabedra from Python or TypeScript, run an in-memory cache, publish and consume durable events, and record Linux host metrics."
 mode: "wide"
 ---
 
@@ -149,6 +149,8 @@ console.log(await adults.collect())
 
 <p className="nb-section-lede" style={{ marginTop: "1.5rem" }}>To move OLAP tables to OLTP, use the <a href="/operations/backup-and-migration#move-olap-tables-to-oltp">offline export and import commands</a>.</p>
 
+<p className="nb-section-lede">To record Linux host metrics in an OLAP table, run <a href="/monitor/quickstart">Nabedra Monitor</a>, a preview agent with one binary and one config file.</p>
+
 </div>
 
 <div className="nb-section">
@@ -285,4 +287,4 @@ with query.stream(batch_rows=64) as batches:
 </div>
 </div>
 
-<p className="nb-footnote">This site documents the source at <a href="https://github.com/nabedra/database/tree/8ce51c071f2781b425544b6b45b4d2b73fc1a158"><code>8ce51c0</code></a>. Follow <a href="/guides/installation">Installation</a> for the latest published packages or the source archive for preview features.</p>
+<p className="nb-footnote">This site documents the source at <a href="https://github.com/nabedra/database/tree/8ce51c071f2781b425544b6b45b4d2b73fc1a158"><code>8ce51c0</code></a>. Follow <a href="/guides/installation">Installation</a> for the latest published packages or the source archive for preview features. The Monitor pages describe unreleased Nabedra Monitor 0.1.0, checked against Nabedra Database 0.5.1.</p>

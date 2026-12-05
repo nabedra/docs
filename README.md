@@ -1,6 +1,6 @@
 # Nabedra documentation
 
-Mintlify site for Nabedra Database, the Python and TypeScript ORMs, Nabedra Cache, and Nabedra Events. The site documents [nabedra-database at `8ce51c0`](https://github.com/nabedra/database/tree/8ce51c071f2781b425544b6b45b4d2b73fc1a158). See [docs.json](docs.json) for navigation and [index.mdx](index.mdx) for the landing page.
+Mintlify site for Nabedra Database, the Python and TypeScript ORMs, Nabedra Cache, Nabedra Events, and Nabedra Monitor. The Monitor pages document unreleased Nabedra Monitor 0.1.0, checked against Nabedra Database 0.5.1. The rest of the site documents [nabedra-database at `8ce51c0`](https://github.com/nabedra/database/tree/8ce51c071f2781b425544b6b45b4d2b73fc1a158). See [docs.json](docs.json) for navigation and [index.mdx](index.mdx) for the landing page.
 
 ## Preview locally
 
